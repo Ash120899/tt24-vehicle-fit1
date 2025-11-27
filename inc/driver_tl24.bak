@@ -1,0 +1,272 @@
+<?php
+namespace TT24_VF;
+if (!defined('ABSPATH')) exit;
+
+/**
+ * TL24 Shopify Driver – versión limpia y compatible (sin tipos, sin ??, sin placeholders)
+ */
+class TL24_Driver {
+  const TABLE = 'tt24_cache_ext';
+  const TTL_SECONDS = 86400; // 24h
+  const TL24_BASE = 'https://turbolader24.com';
+
+  public static function init(){
+    add_action('add_meta_boxes', array(__CLASS__,'add_metabox'));
+    add_action('admin_post_tt24_fetch_tl24', array(__CLASS__,'handle_manual_fetch'));
+    add_action('wp_ajax_tt24_fetch_tl24_ajax', array(__CLASS__,'ajax_fetch'));
+  }
+
+  public static function activate(){
+    global $wpdb;
+    $table = $wpdb->prefix . self::TABLE;
+    $charset = $wpdb->get_charset_collate();
+    $sql = "CREATE TABLE IF NOT EXISTS $table (
+      cache_key VARCHAR(190) PRIMARY KEY,
+      payload LONGTEXT NOT NULL,
+      fetched_at DATETIME NOT NULL,
+      ttl_until DATETIME NOT NULL
+    ) $charset;";
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    dbDelta($sql);
+  }
+
+  /* ----------- UI (metabox) ----------- */
+  public static function add_metabox(){
+    add_meta_box('tt24_tl24_driver','Kompatible Fahrzeuge (TL24)', function($post){
+      $sku = get_post_meta($post->ID, '_sku', true);
+      ?>
+      <p>Raspa compatibilidad desde TL24 (Shopify) y la cachea 24h.</p>
+      <p>SKU (Woo): <code><?php echo esc_html($sku ? $sku : '—'); ?></code></p>
+      <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" id="tt24-tl24-form">
+        <input type="hidden" name="action" value="tt24_fetch_tl24">
+        <input type="hidden" name="product_id" value="<?php echo (int)$post->ID; ?>">
+        <?php wp_nonce_field('tt24_tl24_fetch'); ?>
+        <p><label for="tt24_sku_or_url">SKU Shopify o URL/Handle:</label><br>
+        <input type="text" id="tt24_sku_or_url" name="tt24_sku_or_url" value="<?php echo esc_attr($sku); ?>" style="width:100%"></p>
+        <p class="submit">
+          <button type="submit" class="button button-primary" id="tt24-fetch-btn">Obtener compatibilidad ahora</button>
+          <button type="button" class="button" id="tt24-fetch-ajax">Ejecutar por AJAX</button>
+          <span id="tt24-fetch-status" style="margin-left:8px;color:#666;"></span>
+        </p>
+      </form>
+      <script>
+      (function($){
+        $('#tt24-fetch-ajax').on('click', function(e){
+          e.preventDefault();
+          var $status=$('#tt24-fetch-status');
+          $status.text('Consultando…');
+          $.get(ajaxurl, {
+            action:'tt24_fetch_tl24_ajax',
+            _wpnonce: $('#tt24-tl24-form input[name=_wpnonce]').val(),
+            product_id: <?php echo (int)$post->ID; ?>,
+            tt24_sku_or_url: $('#tt24_sku_or_url').val()
+          }).done(function(res){
+            if(res && res.success){
+              $status.text(res.data && res.data.msg ? res.data.msg : 'Hecho');
+            } else {
+              var m = res && res.data && res.data.msg ? res.data.msg : 'Error';
+              $status.text(m);
+            }
+          }).fail(function(xhr){
+            $status.text('Error de red/WAF ' + (xhr.status||''));
+          });
+        });
+      })(jQuery);
+      </script>
+      <?php
+    }, 'product', 'side', 'default');
+  }
+
+  /* ----------- Handlers ----------- */
+  public static function handle_manual_fetch(){
+    if (!isset($_POST['_wpnonce']) || !wp_verify_nonce($_POST['_wpnonce'], 'tt24_tl24_fetch')){
+      set_transient('tt24_vf_last_error','CSRF/nonce inválido. Recarga la página.');
+      wp_safe_redirect(add_query_arg('tt24_err',1,admin_url('edit.php?post_type=product')));
+      exit;
+    }
+    $pid = isset($_POST['product_id']) ? (int)$_POST['product_id'] : 0;
+    if (!$pid || !current_user_can('edit_post',$pid)){
+      set_transient('tt24_vf_last_error','Producto inválido o sin permisos.');
+      wp_safe_redirect(add_query_arg('tt24_err',1,admin_url('edit.php?post_type=product')));
+      exit;
+    }
+    $input = isset($_POST['tt24_sku_or_url']) ? sanitize_text_field($_POST['tt24_sku_or_url']) : '';
+    $sku = $input ? $input : get_post_meta($pid, '_sku', true);
+    if (!$sku){
+      set_transient('tt24_vf_last_error','Falta SKU/URL/Handle.');
+      wp_safe_redirect(add_query_arg('tt24_err',1,get_edit_post_link($pid,'')));
+      exit;
+    }
+    $err = '';
+    $ok = self::process_and_store($pid, $sku, $err);
+    if (!$ok){
+      set_transient('tt24_vf_last_error', $err ? $err : 'Fallo desconocido.');
+    }
+    wp_safe_redirect(get_edit_post_link($pid, ''));
+    exit;
+  }
+
+  public static function ajax_fetch(){
+    if (!current_user_can('edit_posts')) wp_send_json_error(array('msg'=>'Permisos insuficientes'));
+    if (!check_ajax_referer('tt24_tl24_fetch','_wpnonce', false)) wp_send_json_error(array('msg'=>'Nonce inválido. Recarga.'));
+    $pid = isset($_GET['product_id']) ? (int)$_GET['product_id'] : 0;
+    if (!$pid || !current_user_can('edit_post',$pid)) wp_send_json_error(array('msg'=>'Producto inválido.'));
+    $input = isset($_GET['tt24_sku_or_url']) ? sanitize_text_field($_GET['tt24_sku_or_url']) : '';
+    $sku = $input ? $input : get_post_meta($pid, '_sku', true);
+    if (!$sku) wp_send_json_error(array('msg'=>'Falta SKU/URL/Handle.'));
+    $err = '';
+    $ok = self::process_and_store($pid, $sku, $err);
+    if (!$ok) wp_send_json_error(array('msg'=>$err ? $err : 'Fallo desconocido.'));
+    wp_send_json_success(array('msg'=>'Compatibilidad guardada'));
+  }
+
+  /* ----------- Core ----------- */
+  protected static function process_and_store($pid, $sku_or_url, &$err){
+    $bundle = self::download_product_page_by_sku($sku_or_url);
+    if (!$bundle){ $err='No se resolvió el producto en TL24.'; return false; }
+    $compat = self::extract_compat_json_from_document($bundle['html'], isset($bundle['js']) ? $bundle['js'] : null);
+    if (!$compat){ $err='Sin JSON de compatibilidad en la página/JS.'; return false; }
+
+    update_post_meta($pid, 'tt24_car_json', wp_json_encode($compat, JSON_UNESCAPED_UNICODE));
+    $m = self::derive_facets_from_compat($compat);
+    update_post_meta($pid, 'tt24_engine_codes', $m['engine_codes']);
+    update_post_meta($pid, 'tt24_baujahr_von', $m['from_year']);
+    update_post_meta($pid, 'tt24_baujahr_bis', $m['to_year']);
+    update_post_meta($pid, 'tt24_kraftstoff', $m['fuel']);
+    update_post_meta($pid, 'tt24_kw', $m['kw']);
+    update_post_meta($pid, 'tt24_ps', $m['ps']);
+    update_post_meta($pid, 'tt24_tl24_last_debug', 'Compat OK: ' . current_time('mysql'));
+    return true;
+  }
+
+  protected static function fetch_html($url){
+    $res = wp_remote_get($url, array(
+      'timeout'=>20, 'redirection'=>5,
+      'headers'=>array(
+        'Accept'=>'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'User-Agent'=>'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36',
+        'Referer'=> self::TL24_BASE
+      )
+    ));
+    if (is_wp_error($res)) return null;
+    if (wp_remote_retrieve_response_code($res) !== 200) return null;
+    return wp_remote_retrieve_body($res);
+  }
+
+  protected static function download_product_page_by_sku($sku){
+    // Si viene URL/handle directo
+    if (preg_match('#/products/([^?]+)#i', $sku, $pm)) {
+      $handle = trim($pm[1],'/');
+      $productUrl  = trailingslashit(self::TL24_BASE).'products/'.$handle;
+      $productHtml = self::fetch_html($productUrl);
+      $productJs   = self::fetch_html(trailingslashit(self::TL24_BASE).'products/'.$handle.'.js');
+      if ($productHtml) return array('url'=>$productUrl,'html'=>$productHtml,'js'=>$productJs);
+    }
+
+    // Predictive search por SKU/barcode
+    $ps = trailingslashit(self::TL24_BASE)
+        . 'search/suggest.json?resources[type]=product'
+        . '&resources[options][fields]=title,variants.sku,variants.barcode'
+        . '&resources[options][unavailable_products]=last&q='
+        . rawurlencode($sku);
+    $res = wp_remote_get($ps, array('timeout'=>15, 'headers'=>array('Accept'=>'application/json','User-Agent'=>'Mozilla/5.0')));
+    if (!is_wp_error($res) && wp_remote_retrieve_response_code($res)===200){
+      $json = json_decode(wp_remote_retrieve_body($res), true);
+      $prods = isset($json['resources']['results']['products']) ? $json['resources']['results']['products'] : array();
+      foreach ($prods as $p) {
+        $vars = isset($p['variants']) ? $p['variants'] : array();
+        foreach ($vars as $v) {
+          $vsku = !empty($v['sku']) ? strtoupper($v['sku']) : '';
+          $vbar = !empty($v['barcode']) ? strtoupper($v['barcode']) : '';
+          if ($vsku === strtoupper($sku) || ($vbar && $vbar === strtoupper($sku))){
+            $handle = !empty($p['handle']) ? $p['handle'] : '';
+            if ($handle){
+              $productUrl  = trailingslashit(self::TL24_BASE).'products/'.$handle;
+              $productHtml = self::fetch_html($productUrl);
+              $productJs   = self::fetch_html(trailingslashit(self::TL24_BASE).'products/'.$handle.'.js');
+              if ($productHtml) return array('url'=>$productUrl,'html'=>$productHtml,'js'=>$productJs);
+            }
+          }
+        }
+      }
+    }
+
+    // Fallback: search HTML
+    $searchUrl = trailingslashit(self::TL24_BASE) . 'search?q=' . rawurlencode($sku);
+    $searchHtml = self::fetch_html($searchUrl);
+    if (!$searchHtml) return null;
+    $handlePath = null;
+    if (preg_match('/href=["\']([^"\']*\/products\/[^"\']+)["\']/i', $searchHtml, $m)) {
+      $handlePath = $m[1];
+    } elseif (preg_match('/data-product-handle=["\']([^"\']+)["\']/i', $searchHtml, $m)) {
+      $handlePath = '/products/' . ltrim($m[1], '/');
+    }
+    if (!$handlePath) return null;
+    $handle = trim(preg_replace('#^.*/products/#','',$handlePath),'/');
+    $productUrl  = trailingslashit(self::TL24_BASE).'products/'.$handle;
+    $productHtml = self::fetch_html($productUrl);
+    $productJs   = self::fetch_html(trailingslashit(self::TL24_BASE).'products/'.$handle.'.js');
+    if ($productHtml) return array('url'=>$productUrl,'html'=>$productHtml,'js'=>$productJs);
+    return null;
+  }
+
+  protected static function extract_compat_json_from_document($html, $assetJs=null){
+    // window.__TL24_COMPAT__ = {...}
+    if (preg_match('/__TL24_COMPAT__\s*=\s*(\{.*?\})\s*[;\n]/s', $html, $m)){
+      $j = json_decode($m[1], true);
+      if (is_array($j)) return $j;
+    }
+    // <script id="compatible-vehicles" type="application/json">{...}
+    if (preg_match('/<script[^>]*id=["\']compatible-vehicles["\'][^>]*>(\{.*?\})<\/script>/si', $html, $m)){
+      $raw = html_entity_decode($m[1]);
+      $j = json_decode($raw, true);
+      if (is_array($j)) return $j;
+    }
+    // data-compat="..."
+    if (preg_match('/data-compat=[\'\"]({.*?})[\'\"]/s', $html, $m)){
+      $raw = html_entity_decode($m[1]);
+      $j = json_decode($raw, true);
+      if (is_array($j)) return $j;
+    }
+    // asset compat*.js
+    if (!$assetJs){
+      if (preg_match_all('/<script[^>]+src=["\']([^"\']+compat[^"\']+\.js)["\']/i', $html, $mm)){
+        foreach ($mm[1] as $src){
+          $url = (strpos($src,'http')===0) ? $src : self::TL24_BASE . $src;
+          $js = self::fetch_html($url);
+          if ($js && preg_match('/__TL24_COMPAT__\s*=\s*(\{.*?\})\s*[;\n]/s', $js, $m)){
+            $j = json_decode($m[1], true);
+            if (is_array($j)) return $j;
+          }
+        }
+      }
+    } else {
+      if (preg_match('/__TL24_COMPAT__\s*=\s*(\{.*?\})\s*[;\n]/s', $assetJs, $m)){
+        $j = json_decode($m[1], true);
+        if (is_array($j)) return $j;
+      }
+    }
+    return null;
+  }
+
+  protected static function derive_facets_from_compat($json){
+    $eng = array(); $from = null; $to = null; $fuel = array(); $kw = array(); $ps = array();
+    $items = isset($json['items']) ? $json['items'] : (isset($json['vehicles']) ? $json['vehicles'] : array());
+    foreach ($items as $it){
+      if (!empty($it['engine'])) { $eng[] = $it['engine']; }
+      if (!empty($it['from']))   { $from = $from ? min($from, (int)$it['from']) : (int)$it['from']; }
+      if (!empty($it['to']))     { $to   = $to   ? max($to,   (int)$it['to'])   : (int)$it['to']; }
+      if (!empty($it['fuel']))   { $fuel[] = $it['fuel']; }
+      if (!empty($it['kw']))     { $kw[] = (int)$it['kw']; }
+      if (!empty($it['ps']))     { $ps[] = (int)$it['ps']; }
+    }
+    return array(
+      'engine_codes' => implode(', ', array_values(array_unique($eng))),
+      'from_year'    => $from ? $from : '',
+      'to_year'      => $to   ? $to   : '',
+      'fuel'         => implode(', ', array_values(array_unique($fuel))),
+      'kw'           => $kw ? max($kw) : '',
+      'ps'           => $ps ? max($ps) : ''
+    );
+  }
+}

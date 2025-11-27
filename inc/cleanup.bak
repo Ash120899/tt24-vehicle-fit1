@@ -1,0 +1,20 @@
+<?php
+if (!defined('ABSPATH')) exit;
+
+add_action('add_meta_boxes', function(){
+    global $wp_meta_boxes;
+    $screen='product';
+    if (!isset($wp_meta_boxes[$screen])) return;
+    foreach (['side','normal','advanced'] as $ctx){
+        if (empty($wp_meta_boxes[$screen][$ctx])) continue;
+        foreach (['high','core','default','low'] as $prio){
+            if (empty($wp_meta_boxes[$screen][$ctx][$prio])) continue;
+            foreach ($wp_meta_boxes[$screen][$ctx][$prio] as $id=>$box){
+                $title = isset($box['title']) ? $box['title'] : '';
+                if (is_string($title) && stripos($title,'(TL24)')!==false) {
+                    unset($wp_meta_boxes[$screen][$ctx][$prio][$id]);
+                }
+            }
+        }
+    }
+}, 1000);

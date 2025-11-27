@@ -1,0 +1,58 @@
+<?php
+class TT24_Compat_Metabox {
+    public static function init(){
+        add_action('add_meta_boxes', [__CLASS__,'add']);
+        add_action('admin_enqueue_scripts',[__CLASS__,'assets']);
+        add_action('wp_ajax_tt24_tecalliance', [__CLASS__,'ajax']);
+    }
+    public static function add(){
+        add_meta_box('tt24_tec_box','Kompatible Fahrzeuge (TecAlliance – Neu)',[__CLASS__,'render'],'product','side','default');
+    }
+    public static function assets($hook){
+        if($hook !== 'post.php' && $hook !== 'post-new.php') return;
+        wp_enqueue_style('tt24-compat', TT24_TEC_URL.'assets/admin.css', [], TT24_TEC_VERSION);
+        wp_enqueue_script('tt24-compat', TT24_TEC_URL.'assets/admin.js', ['jquery'], TT24_TEC_VERSION, true);
+        wp_localize_script('tt24-compat','TT24TEC',[
+            'nonce'=> wp_create_nonce('tt24_tec'),
+            'action'=> 'tt24_tecalliance'
+        ]);
+    }
+    public static function render($post){
+        echo '<p>Kompatibilität via TecAlliance. Der Importer bleibt unverändert.</p>';
+        echo '<p><button type="button" class="button button-primary" id="tt24-auto">Automatisch ermitteln</button></p>';
+        echo '<div id="tt24-compat-result"><em>Noch nichts ermittelt.</em></div>';
+    }
+    public static function ajax(){
+        check_ajax_referer('tt24_tec','nonce');
+        if(!current_user_can('edit_products')) wp_send_json_error('cap');
+        $post_id = intval($_POST['post_id'] ?? 0);
+        $sku = get_post_meta($post_id, '_sku', true);
+        $brandNo = intval($_POST['brandNo'] ?? 128); // default BE TURBO for demo
+        // step A: articleId
+        $articleId = TT24_Tec_Client::article_id_from_number($brandNo, $sku);
+        if(empty($articleId)){
+            wp_send_json_error(['step'=>'A','message'=>'Kein articleId (prüfe SKU/brandNo).']);
+        }
+        // step B: manufacturers
+        $mans = TT24_Tec_Client::manufacturers_for_article($articleId);
+        if(empty($mans)){
+            wp_send_json_error(['step'=>'B','message'=>'Keine Hersteller verknüpft.']);
+        }
+        // for each manu, fetch top 1-2 series (facets) and return a compact preview (not saving yet)
+        $preview = [];
+        foreach($mans as $m){
+            $s = TT24_Tec_Client::series_for_manu($m['manuId']);
+            $facets = $s['json']['vehicleModelSeriesFacets']['counts'] ?? [];
+            $preview[] = [
+                'manu'=>$m,
+                'seriesCount'=> count($facets),
+                'series'=> array_slice($facets,0,5)
+            ];
+        }
+        wp_send_json_success([
+            'articleId'=>$articleId,
+            'manufacturers'=>$mans,
+            'preview'=>$preview
+        ]);
+    }
+}

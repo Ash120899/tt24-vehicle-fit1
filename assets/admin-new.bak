@@ -1,0 +1,20 @@
+jQuery(function($){
+  $('#tt24c-enrich-new').on('click', function(e){
+    e.preventDefault();
+    var $btn=$(this), post=$btn.data('post'), nonce=$btn.data('nonce');
+    var $out = $('#tt24c-result-new');
+    $out.text('Lade Kompatibilität...');
+    $.post(TT24CNEW.ajax, { action:'tt24c_enrich_auto_new', post:post, _nonce:nonce }, function(res){
+      if(!res || !res.success){ $out.text(res && res.data && res.data.msg ? res.data.msg : 'Fehler.'); return; }
+      var html = '<strong>Gefundene Fahrzeuge: '+res.data.count+'</strong><hr/>';
+      if(res.data.sample){
+        html += '<table style="width:100%"><thead><tr><th style=\'text-align:left\'>Beschreibung</th><th>PS</th><th>Hubraum</th><th>Jahre</th></tr></thead><tbody>';
+        res.data.sample.forEach(function(r){
+          html += '<tr><td>'+ (r.desc||'') +'</td><td style="text-align:center">'+ (r.ps||'') +'</td><td style="text-align:center">'+ (r.ccm||'') +'</td><td style="text-align:center">'+ (r.years||'') +'</td></tr>';
+        });
+        html += '</tbody></table>';
+      }
+      $out.html(html);
+    });
+  });
+});

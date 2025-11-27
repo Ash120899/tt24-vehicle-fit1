@@ -1,0 +1,34 @@
+<?php
+/**
+ * Compat: admin_tec.php
+ * Mantiene el menú antiguo redirigiendo/mostrando la pantalla OO de TT24_Settings.
+ * Si ya no lo necesitas, puedes eliminar este archivo y su include.
+ */
+
+if ( ! defined( 'ABSPATH' ) ) exit;
+
+if ( ! class_exists( 'TT24_Admin_Tec_Compat' ) ) :
+
+class TT24_Admin_Tec_Compat {
+
+    public static function bootstrap() {
+        // Si en alguna parte se hace include de este archivo, registramos un submenú que apunta a la misma página.
+        add_action( 'admin_menu', [ __CLASS__, 'menu' ], 99 );
+    }
+
+    public static function menu() {
+        // No crear una página nueva: apuntar al mismo slug de TT24_Settings
+        add_submenu_page(
+            'options-general.php',
+            'TT24 Vehicle Fit (Compat)',
+            'TT24 Vehicle Fit (Compat)',
+            'manage_options',
+            'tt24-tec-settings',
+            [ 'TT24_Settings', 'render' ] // reutiliza la render actual
+        );
+    }
+}
+
+TT24_Admin_Tec_Compat::bootstrap();
+
+endif;

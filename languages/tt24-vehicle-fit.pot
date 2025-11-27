@@ -1,0 +1,11 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: tt24-vehicle-fit\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2025-10-14 12:11\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Domain: tt24-vehicle-fit\n"
+
+# Add your strings with xgettext or Poedit.

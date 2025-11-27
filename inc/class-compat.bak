@@ -1,0 +1,202 @@
+<?php
+if (!defined('ABSPATH')) { exit; }
+
+if (!class_exists('TT24_CompatService')) {
+class TT24_CompatService {
+
+    public static function brands_for_product($post_id){
+        $brands = [];
+
+        // A) OEMs directos
+        $oems_json = get_post_meta($post_id, 'tt24_oems_json', true);
+        if ($oems_json) {
+            $oems = is_array($oems_json) ? $oems_json : json_decode($oems_json, true);
+            if (is_array($oems)) {
+                foreach ($oems as $o) {
+                    if (!empty($o['mfrId']) && !empty($o['mfrName'])) {
+                        $brands[(int)$o['mfrId']] = $o['mfrName'];
+                    }
+                }
+            }
+        }
+
+        // B) Fallback: JSON de artículo TecDoc
+        if (empty($brands)) {
+            $candidates = ['tt24_tecdoc_article_json','tt24_article_json','tt24_car_json_article','tt24_article_tecdoc','tt24_article'];
+            foreach ($candidates as $k) {
+                $raw = get_post_meta($post_id, $k, true);
+                if (!$raw) continue;
+                $arr = is_array($raw) ? $raw : json_decode($raw, true);
+                if (!$arr) continue;
+                $oems = isset($arr['oemNumbers']) ? $arr['oemNumbers'] : null;
+                if (is_array($oems)) {
+                    foreach ($oems as $o) {
+                        if (!empty($o['mfrId']) && !empty($o['mfrName'])) {
+                            $brands[(int)$o['mfrId']] = $o['mfrName'];
+                        }
+                    }
+                    if (!empty($brands)) break;
+                }
+            }
+        }
+
+        
+        // EXTRA: Escaneo global de metas por cualquier JSON que contenga oemNumbers
+        if (empty($brands)) {
+            $all = get_post_meta($post_id);
+            foreach ($all as $k=>$vals) {
+                foreach ((array)$vals as $v) {
+                    if (is_array($v)) { $arr = $v; }
+                    else {
+                        $vstr = (string)$v;
+                        if (strpos($vstr,'{')===false and strpos($vstr,'[')===false) continue;
+                        $arr = json_decode($vstr, true);
+                    }
+                    if (!$arr) continue;
+                    if (isset($arr['oemNumbers']) && is_array($arr['oemNumbers'])) {
+                        foreach ($arr['oemNumbers'] as $o) {
+                            if (!empty($o['mfrId']) && !empty($o['mfrName'])) { $brands[(int)$o['mfrId']]=$o['mfrName']; }
+                        }
+                        if (!empty($brands)) break 2;
+                    }
+                }
+            }
+        }
+
+        // C) Fallback VIN
+        if (empty($brands)) {
+            $vin = get_post_meta($post_id, 'tt24_vin_raw', true);
+            if (!$vin) $vin = get_post_meta($post_id, 'tt24_vin', true);
+            if (!$vin) {
+                $all = get_post_meta($post_id);
+                foreach ($all as $k=>$vals) {
+                    if (stripos($k,'vin')!==false) {
+                        foreach ((array)$vals as $v) {
+                            if (is_array($v)) continue;
+                            $cand = preg_replace('/\s+/','', (string)$v);
+                            if (strlen($cand)>=17) { $vin = substr($cand,0,17); break; }
+                        }
+                    }
+                    if ($vin) break;
+                }
+            }
+            if ($vin) {
+                $r = TT24_TecAlliance::getVehiclesByVIN($vin);
+                if (!empty($r['ok']) && $r['ok'] && !empty($r['json']['getVehiclesByVIN']['linkageTargets'])) {
+                    foreach ($r['json']['getVehiclesByVIN']['linkageTargets'] as $v) {
+                        if (!empty($v['mfrId']) && !empty($v['mfrName'])) {
+                            $brands[(int)$v['mfrId']] = $v['mfrName'];
+                        }
+                    }
+                }
+            }
+        }
+
+        // D) Fallback KBA
+        if (empty($brands)) {
+            $hsn = get_post_meta($post_id, 'tt24_kba_hsn', true);
+            $tsn = get_post_meta($post_id, 'tt24_kba_tsn', true);
+            if ($hsn && $tsn) {
+                $r = TT24_TecAlliance::getVehicleIdsByKBA($hsn, $tsn);
+                if (!empty($r['ok']) && $r['ok'] && !empty($r['json']['getVehicleIdsByKBA']['vehicles'])) {
+                    foreach ($r['json']['getVehicleIdsByKBA']['vehicles'] as $v) {
+                        if (!empty($v['mfrId']) && !empty($v['mfrName'])) {
+                            $brands[(int)$v['mfrId']] = $v['mfrName'];
+                        }
+                    }
+                }
+            }
+        }
+
+        $out = [];
+        foreach ($brands as $id=>$name) { $out[] = ['id'=>$id,'name'=>$name]; }
+        return $out;
+    }
+
+    public static function map_vehicle_item($v){
+        $von = !empty($v['beginYearMonth']) ? substr($v['beginYearMonth'],0,4) : '';
+        $bis = !empty($v['endYearMonth'])   ? substr($v['endYearMonth'],0,4)   : '';
+        $kw  = isset($v['kiloWattsFrom']) ? (int)$v['kiloWattsFrom'] : (isset($v['kiloWattsTo']) ? (int)$v['kiloWattsTo'] : null);
+        $ps  = isset($v['horsePowerFrom'])? (int)$v['horsePowerFrom']: (isset($v['horsePowerTo'])? (int)$v['horsePowerTo'] : null);
+        $eng = [];
+        if (!empty($v['engines'])) {
+            foreach ($v['engines'] as $e) { if (!empty($e['code'])) $eng[$e['code']] = true; }
+        }
+        $kba = '';
+        if (!empty($v['kbaNumbers']) && is_array($v['kbaNumbers'])) $kba = implode(', ', $v['kbaNumbers']);
+        return [
+            'linkageTargetId' => isset($v['linkageTargetId']) ? $v['linkageTargetId'] : null,
+            'linkageType'     => isset($v['linkageTargetType']) ? $v['linkageTargetType'] : null,
+            'seriesId'        => isset($v['vehicleModelSeriesId']) ? $v['vehicleModelSeriesId'] : null,
+            'seriesName'      => isset($v['vehicleModelSeriesName']) ? $v['vehicleModelSeriesName'] : '',
+            'manuId'          => isset($v['mfrId']) ? $v['mfrId'] : null,
+            'manuName'        => isset($v['mfrName']) ? $v['mfrName'] : '',
+            'desc'            => isset($v['description']) ? $v['description'] : (isset($v['modelName']) ? $v['modelName'] : ''),
+            'ccm'             => isset($v['capacityCC']) ? $v['capacityCC'] : null,
+            'kw'              => $kw,
+            'ps'              => $ps,
+            'years'           => ($von && $bis) ? ($von.' – '.$bis) : ($von ?: $bis),
+            'fuel'            => isset($v['fuelType']) ? $v['fuelType'] : '',
+            'engines'         => implode(', ', array_keys($eng)),
+            'kba'             => $kba,
+        ];
+    }
+
+    public static function fetch_series_facets($mfrId){
+        $r = TT24_TecAlliance::getLinkageTargets([
+            'mfrIds'=>[(int)$mfrId],
+            'includeVehicleModelSeriesFacets'=>true,
+            'includeLinkageTargetTypeFacets'=>true,
+            'perPage'=>1
+        ]);
+        $types=[]; $series=[];
+        if (!empty($r['ok']) && $r['ok'] && !empty($r['json']['getLinkageTargets'])) {
+            $g = $r['json']['getLinkageTargets'];
+            if (!empty($g['linkageTargetTypeFacets'])) {
+                foreach ($g['linkageTargetTypeFacets'] as $f) {
+                    $map = ['P'=>'Pkw & leichte Nutzfahrzeuge','C'=>'Nutzfahrzeuge'];
+                    $key = $f['linkageTargetType'];
+                    $types[] = ['key'=>$key,'name'=> isset($map[$key]) ? $map[$key] : $key ];
+                }
+            } else {
+                $types[] = ['key'=>'P','name'=>'Pkw & leichte Nutzfahrzeuge'];
+            }
+            if (!empty($g['vehicleModelSeriesFacets'])) {
+                foreach ($g['vehicleModelSeriesFacets'] as $s) {
+                    $series[] = ['id'=>(int)$s['id'],'name'=>$s['name'],'count'=>(int)(isset($s['count'])?$s['count']:0)];
+                }
+            }
+        }
+        return ['types'=>$types,'series'=>$series];
+    }
+
+    public static function fetch_series_variants($mfrId,$seriesId){
+        $r = TT24_TecAlliance::getLinkageTargets([
+            'mfrIds'=>[(int)$mfrId],
+            'vehicleModelSeriesIds'=>[(int)$seriesId],
+            'perPage'=>200
+        ]);
+        $rows=[];
+        if (!empty($r['ok']) && $r['ok'] && !empty($r['json']['getLinkageTargets']['linkageTargets'])) {
+            foreach ($r['json']['getLinkageTargets']['linkageTargets'] as $v) {
+                $rows[] = self::map_vehicle_item($v);
+            }
+        }
+        return $rows;
+    }
+
+    public static function save_fitments($post_id, $rows){
+        if (empty($rows)) return;
+        update_post_meta($post_id, 'tt24_car_json', wp_json_encode($rows, JSON_UNESCAPED_UNICODE));
+
+        $best = $rows[0];
+        update_post_meta($post_id, 'tt24_engine_codes', $best['engines']);
+        update_post_meta($post_id, 'tt24_baujahr_von',  preg_replace('/\D/','', substr($best['years'],0,4)));
+        update_post_meta($post_id, 'tt24_baujahr_bis',  preg_replace('/\D/','', substr($best['years'],-4)));
+        update_post_meta($post_id, 'tt24_kraftstoff',   $best['fuel']);
+        if (!empty($best['kw'])) update_post_meta($post_id, 'tt24_kw', (int)$best['kw']);
+        if (!empty($best['ps'])) update_post_meta($post_id, 'tt24_ps', (int)$best['ps']);
+        if (!empty($best['ccm'])) update_post_meta($post_id, 'tt24_capacity_cc', (int)$best['ccm']);
+    }
+} // class
+} // if class_exists
